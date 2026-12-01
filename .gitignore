@@ -1,0 +1,31 @@
+# Binários compilados e objetos C
+cfs
+teste
+kdf
+teste_kdf
+*.o
+*.out
+
+# Diretórios de execução e testes do FUSE
+.pasta_oculta/
+mnt/
+pasta_nativa/
+
+# Credenciais do Google Drive (NUNCA subir para o GitHub)
+credentials.json
+token.json
+token_data.json
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# IDEs e arquivos temporários
+.vscode/
+*.tmp
+.DS_Store
+
+# Opcional: descomente se não quiser versionar os JSONs brutos de benchmark
+benchmark_*.json
