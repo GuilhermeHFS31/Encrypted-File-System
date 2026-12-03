@@ -30,21 +30,22 @@ void get_real_path(const char* virtual_path, char * real_path){
     strncpy(tmp_path, virtual_path, sizeof(tmp_path) -1);
     tmp_path[sizeof(tmp_path) -1] = '\0';
 
-    char *token = strtok(tmp_path, "/");
-    while(token != NULL) {
+    char *saveptr = NULL;
+    char *token = strtok_r(tmp_path, "/", &saveptr);
+    while (token != NULL) {
         char encrypted_name_hex[PATH_MAX];
 
-        if(strcmp(token, ".") == 0 || strcmp(token, "..") == 0){
+        if (strcmp(token, ".") == 0 || strcmp(token, "..") == 0) {
             strncat(real_path, "/", PATH_MAX - strlen(real_path) - 1);
             strncat(real_path, token, PATH_MAX - strlen(real_path) - 1);
-        } else 
-        {
+        } else {
             cipher_name(token, encrypted_name_hex);
             strncat(real_path, "/", PATH_MAX - strlen(real_path) - 1);
-            strncat(real_path, encrypted_name_hex, PATH_MAX - strlen(real_path));
+            strncat(real_path, encrypted_name_hex, PATH_MAX - strlen(real_path) - 1);
         }
-        token = strtok(NULL, "/");
+        token = strtok_r(NULL, "/", &saveptr);
     }
+
 }
 
 
@@ -197,23 +198,28 @@ static int cfs_read_aux(char * path, uint8_t **ciphertext, size_t *ciphertext_le
     if (filesize < CFS_FILE_METADATA_SIZE)
     {
         fclose(file);
-        return -1; //vazio ou corrompido
+        return 0; //vazio ou corrompido - EOF
     }
 
     *ciphertext_len = (size_t) filesize - CFS_FILE_METADATA_SIZE;
     *ciphertext = malloc(sizeof(uint8_t) * (*ciphertext_len));
 
     if (!*ciphertext){ 
-        memset(*ciphertext, 0, *ciphertext_len);
         fclose(file);
         return -ENOMEM;
     }
 
-    // #TODO fazer a verificacao dos reads aqui depois
-    fread(salt, sizeof(uint8_t), CFS_SALT_SIZE, file);
-    fread(IV, sizeof(uint8_t), AES_CTR_IV_LENGTH, file);
-    fread(*ciphertext, sizeof(uint8_t), *ciphertext_len, file);
-    fread(hmac_stored, sizeof(uint8_t), HMAC_SHA512_HASH_LENGTH, file);
+    if (fread(salt, sizeof(uint8_t), CFS_SALT_SIZE, file) != CFS_SALT_SIZE ||
+        fread(IV, sizeof(uint8_t), AES_CTR_IV_LENGTH, file) != AES_CTR_IV_LENGTH ||
+        fread(*ciphertext, sizeof(uint8_t), *ciphertext_len, file) != *ciphertext_len ||
+        fread(hmac_stored, sizeof(uint8_t), HMAC_SHA512_HASH_LENGTH, file) != HMAC_SHA512_HASH_LENGTH)
+    {
+        fclose(file);
+        memset(*ciphertext, 0, *ciphertext_len);
+        free(*ciphertext);
+        *ciphertext = NULL;
+        return -EIO;
+    }
 
     fclose(file);
 
@@ -236,8 +242,6 @@ static int cfs_read_aux(char * path, uint8_t **ciphertext, size_t *ciphertext_le
         free(*ciphertext);
         memset(key_aes, 0, sizeof(key_aes));
         memset(key_hmac, 0, sizeof(key_hmac));
-        memset(authenticated_data, 0, authenticated_len);
-        free(authenticated_data);
         return rc;
     }
 
@@ -402,7 +406,7 @@ static int cfs_write(const char *path, const char *buf, size_t size, off_t offse
         uint8_t *plaintext_join = malloc(sizeof(uint8_t) * (new_plaintext_len));
         if (!plaintext_join)
         { 
-            memset(plaintext, 0, old_plaintext_len);
+            memset(old_plaintext, 0, old_plaintext_len);
             free(old_plaintext);
             memset(plaintext, 0, size);
             free(plaintext);
@@ -456,8 +460,6 @@ static int cfs_write(const char *path, const char *buf, size_t size, off_t offse
         free(plaintext);
         memset(key_aes, 0, sizeof(key_aes));
         memset(key_hmac, 0, sizeof(key_hmac));
-        memset(authenticated_data, 0, authenticated_len);
-        free(authenticated_data);
         return rc;
     }
 
@@ -597,9 +599,6 @@ static int cfs_truncate(const char *path, off_t size, struct fuse_file_info *fi)
         free(new_plaintext);
         memset(key_aes, 0, sizeof(key_aes));
         memset(key_hmac, 0, sizeof(key_hmac));
-        memset(authenticated_data, 0, authenticated_len);
-        free(authenticated_data);
-
         return rc;
     }
 
@@ -706,6 +705,19 @@ static int cfs_rmdir(const char *path) {
     return 0;
 }
 
+static int cfs_utimens(const char *path, const struct timespec tv[2], struct fuse_file_info *fi)
+{
+    (void) fi;
+    char real_path[PATH_MAX];
+    get_real_path(path, real_path);
+
+    if (utimensat(AT_FDCWD, real_path, tv, AT_SYMLINK_NOFOLLOW) == -1) {
+        return -errno;
+    }
+    return 0;
+}
+
+
 static const struct fuse_operations cfs_oper = {
     .getattr    = cfs_getattr,
     .readdir    = cfs_readdir,
@@ -717,7 +729,8 @@ static const struct fuse_operations cfs_oper = {
     .unlink     = cfs_unlink,
     .rename     = cfs_rename,
     .mkdir      = cfs_mkdir,
-    .rmdir      = cfs_rmdir
+    .rmdir      = cfs_rmdir,
+    .utimens    = cfs_utimens
     //TODO CFS_APAGAR
 };
 

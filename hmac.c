@@ -2,7 +2,7 @@
 #include <string.h>
 #include "sha2.h"
 
-static int constant_time_compare(const uint8_t *a, const uint8_t *b, size_t length)
+int constant_time_compare(const uint8_t *a, const uint8_t *b, size_t length)
 {
     int result = 0;
 

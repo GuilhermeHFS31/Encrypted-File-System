@@ -15,4 +15,7 @@ int verify_hmac(const uint8_t *key, size_t key_len,
                 const uint8_t *data, size_t data_len,
                 const uint8_t *stored_mac);
 
+int constant_time_compare(const uint8_t *a, const uint8_t *b, size_t length);
+
+
 #endif 

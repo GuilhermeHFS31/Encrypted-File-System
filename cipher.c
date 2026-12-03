@@ -126,7 +126,7 @@ int decipher_name(const char* in_hex, char* name){
     uint8_t hmac_check[64];
     hmac_sha512(key_hmac_name, 32, (const uint8_t*) name, cipher_bin_len, hmac_check);
 
-    if (memcmp(iv_siv, hmac_check, 16) != 0) {
+    if (!constant_time_compare(iv_siv, hmac_check, 16)) {
         printf("[DEBUG decipher] HMAC invalido! Esperado pelo IV vs Recalculado\n");
         return -1;
     }

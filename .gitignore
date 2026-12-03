@@ -12,7 +12,7 @@ mnt/
 pasta_nativa/
 
 # Credenciais do Google Drive (NUNCA subir para o GitHub)
-gloud_auth/
+gcloud_auth/
 # credentials.json
 # token.json
 # token_data.json

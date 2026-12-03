@@ -2,7 +2,7 @@ CC ?= gcc
 
 CPPFLAGS = -D_FILE_OFFSET_BITS=64 -DFUSE_USE_VERSION=31 \
            -include sys/types.h -include stddef.h -include shim.h
-CFLAGS = -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wno-attributes
+CFLAGS = -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wno-attributes -O2
 FUSE_CFLAGS = $(shell pkg-config fuse3 --cflags)
 FUSE_LIBS = $(shell pkg-config fuse3 --libs)
 
