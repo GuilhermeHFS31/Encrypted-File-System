@@ -19,6 +19,16 @@ static char pasta_oculta[PATH_MAX] = {0};
 static  char senha_global[MAX_PASS_LEN] = {0};
 // static const char *senha_global = "senhasupersecreta"; // temporario
 
+typedef struct {
+    uint8_t *data;
+    size_t size;
+    size_t capacity;
+    uint8_t salt[CFS_SALT_SIZE];
+    int has_salt;
+    int dirty;
+    char real_path[PATH_MAX];
+} cfs_fh_t;
+
 void get_real_path(const char* virtual_path, char * real_path){
     snprintf(real_path, PATH_MAX, "%s", pasta_oculta);
 
@@ -117,24 +127,31 @@ static int cfs_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
     return 0;
 }
 
+static int cfs_read_aux(char *path, uint8_t **ciphertext, size_t *ciphertext_len, uint8_t *salt);
 static int cfs_open(const char *path, struct fuse_file_info *fi) {
-    (void) fi;
     char real_path[PATH_MAX];
-    // struct stat finfo;
-    // snprintf(real_path, sizeof(real_path), "%s%s", pasta_oculta, path);
     get_real_path(path, real_path);
-    // if (stat(real_path, &finfo) != 0) 
-    // { 
-    //     return -errno;
-    // }
 
-    int file_descriptor = open(real_path, fi->flags);
-    if (file_descriptor == -1) 
-    { 
-        return -errno; 
+    int fd = open(real_path, fi->flags);
+    if (fd == -1) return -errno;
+    close(fd);
+
+    cfs_fh_t *fh = calloc(1, sizeof(cfs_fh_t));
+    if (!fh) return -ENOMEM;
+   snprintf(fh->real_path, sizeof(fh->real_path), "%s", real_path);
+
+    struct stat st;
+    if (stat(real_path, &st) == 0 && st.st_size >= CFS_FILE_METADATA_SIZE) {
+        int rc = cfs_read_aux(real_path, &fh->data, &fh->size, fh->salt);
+        if (rc != 0) {
+            free(fh);
+            return rc;
+        }
+        fh->capacity = fh->size;
+        fh->has_salt = 1;
     }
-    
-    close(file_descriptor);
+
+    fi->fh = (uint64_t)(uintptr_t)fh;
     return 0;
 }
 
@@ -202,7 +219,7 @@ static int cfs_read_aux(char * path, uint8_t **ciphertext, size_t *ciphertext_le
     }
 
     *ciphertext_len = (size_t) filesize - CFS_FILE_METADATA_SIZE;
-    *ciphertext = malloc(sizeof(uint8_t) * (*ciphertext_len));
+    *ciphertext = malloc(*ciphertext_len == 0 ? 1 : *ciphertext_len);
 
     if (!*ciphertext){ 
         fclose(file);
@@ -266,262 +283,137 @@ static int cfs_read_aux(char * path, uint8_t **ciphertext, size_t *ciphertext_le
 }
 
 
+static int cfs_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+    (void) path;
+    cfs_fh_t *fh = (cfs_fh_t *)(uintptr_t)fi->fh;
+    if (!fh || !fh->data || (size_t)offset >= fh->size) return 0;
 
-static int cfs_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
-{
-    (void) fi;
-    char real_path[PATH_MAX];
-
-    uint8_t kdf_salt[CFS_SALT_SIZE];
-    uint8_t *ciphertext = NULL;
-    size_t ciphertext_len;
-    int rc = 0;
-
-    // snprintf(real_path, sizeof(real_path), "%s%s", pasta_oculta, path);
-    get_real_path(path, real_path);
-    
-    rc = cfs_read_aux(real_path, &ciphertext, &ciphertext_len, kdf_salt);
-
-    if (rc != 0)
-    {
-        return rc; // erro
+    size_t to_read = size;
+    if ((size_t)offset + size > fh->size) {
+        to_read = fh->size - (size_t)offset;
     }
-
-    size_t bytes_to_read = 0;
-
-    if ((size_t) offset < ciphertext_len)
-    {
-        if (offset + size > ciphertext_len) 
-        {
-            bytes_to_read = ciphertext_len - offset;
-        }
-        else
-        {
-            bytes_to_read = size;
-        }
-        memcpy(buf, ciphertext + offset, bytes_to_read);
-    }
-
-
-    memset(ciphertext, 0, ciphertext_len);
-    free(ciphertext);
-
-    return (int) bytes_to_read;
+    memcpy(buf, fh->data + offset, to_read);
+    return (int)to_read;
 }
 
-
 static int cfs_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
-    (void) fi;
-    char real_path[PATH_MAX];
-    FILE* file;
-    int rc = 0;
-    struct stat finfo;
+    (void) path;
+    cfs_fh_t *fh = (cfs_fh_t *)(uintptr_t)fi->fh;
+    if (!fh) return -EBADF;
 
-    uint8_t kdf_salt[CFS_SALT_SIZE];
-    uint8_t IV[AES_CTR_IV_LENGTH];
-    uint8_t hmac_stored[HMAC_SHA512_HASH_LENGTH];
-
-    uint8_t key_aes[AES256_KEY_LENGTH];
-    uint8_t key_hmac[AES256_KEY_LENGTH];
-
-    // snprintf(real_path, sizeof(real_path), "%s%s", pasta_oculta, path);
-    get_real_path(path, real_path);
-
-    if (generate_random_bytes(IV, AES_CTR_IV_LENGTH) !=0)
-    {
-        return -EIO;
-    }   
-
-    off_t filesize = 0; 
-    if (stat(real_path, &finfo) == 0)
-    {
-        filesize = finfo.st_size; 
+    size_t end = (size_t)offset + size;
+    if (end > fh->capacity) {
+        size_t new_cap = fh->capacity ? fh->capacity : 4096;
+        while (new_cap < end) new_cap *= 2;
+        uint8_t *tmp = realloc(fh->data, new_cap);
+        if (!tmp) return -ENOMEM;
+        if (new_cap > fh->capacity) {
+            memset(tmp + fh->capacity, 0, new_cap - fh->capacity);
+        }
+        fh->data = tmp;
+        fh->capacity = new_cap;
     }
 
-    uint8_t *write_buffer = NULL;
-    size_t write_len = 0;
+    memcpy(fh->data + offset, buf, size);
+    if (end > fh->size) fh->size = end;
+    fh->dirty = 1;
+    return (int)size;
+}
 
-    size_t alloc_size = (size == 0) ? 1 : size;
-    uint8_t *plaintext = malloc(sizeof(uint8_t) * (alloc_size));
-    
-    if (!plaintext)
-    { 
+static int cfs_flush_fh(cfs_fh_t *fh) {
+    if (!fh || !fh->dirty) return 0;
+
+    int rc = 0;
+    uint8_t iv[AES_CTR_IV_LENGTH];
+    uint8_t key_aes[AES256_KEY_LENGTH], key_hmac[AES256_KEY_LENGTH];
+    uint8_t hmac_stored[HMAC_SHA512_HASH_LENGTH];
+
+    if (!fh->has_salt && generate_random_bytes(fh->salt, CFS_SALT_SIZE) != 0) {
+        return -EIO;
+    }
+    if (generate_random_bytes(iv, AES_CTR_IV_LENGTH) != 0 ||
+        key_derivation_function(senha_global, strlen(senha_global), fh->salt, key_aes, key_hmac) != 0) {
+        return -EIO;
+    }
+
+    uint8_t *cipher_buf = malloc(fh->size == 0 ? 1 : fh->size);
+    if (!cipher_buf) {
+        memset(key_aes, 0, sizeof(key_aes));
+        memset(key_hmac, 0, sizeof(key_hmac));
         return -ENOMEM;
     }
 
-    if (size > 0 && buf)
-    {
-        memcpy(plaintext, buf, size);
+    if (fh->size > 0) {
+        memcpy(cipher_buf, fh->data, fh->size);
+        crypto_encrypt_aes256_ctr(key_aes, iv, cipher_buf, fh->size);
     }
 
-    if (filesize < CFS_FILE_METADATA_SIZE) //new file
-    {
+    uint8_t *auth_data = NULL;
+    size_t auth_len = 0;
+    rc = cfs_build_authenticated_data(fh->salt, iv, cipher_buf, fh->size, &auth_data, &auth_len);
+    if (rc == 0) {
+        hmac_sha512(key_hmac, AES256_KEY_LENGTH, auth_data, auth_len, hmac_stored);
+        memset(auth_data, 0, auth_len);
+        free(auth_data);
 
-        if(generate_random_bytes(kdf_salt, CFS_SALT_SIZE) !=0)
-        {
-            memset(plaintext, 0, size);
-            free(plaintext);
-            return -EIO;
+        FILE *file = fopen(fh->real_path, "wb");
+        if (!file) {
+            rc = -errno;
+        } else {
+            fwrite(fh->salt, 1, CFS_SALT_SIZE, file);
+            fwrite(iv, 1, AES_CTR_IV_LENGTH, file);
+            if (fh->size > 0) fwrite(cipher_buf, 1, fh->size, file);
+            fwrite(hmac_stored, 1, HMAC_SHA512_HASH_LENGTH, file);
+            fclose(file);
+            fh->has_salt = 1;
+            fh->dirty = 0;
         }
-
-
-        if(key_derivation_function(senha_global, strlen(senha_global), kdf_salt, key_aes, key_hmac) != 0)
-        {
-            memset(plaintext, 0, size);
-            free(plaintext);
-            return -EIO;
-        }
-
-
-        crypto_encrypt_aes256_ctr(key_aes, IV, plaintext, size);
-
-        // hmac_sha512(key_hmac, AES256_KEY_LENGTH, plaintext, size, hmac_stored);
-
-        write_buffer = plaintext;
-        write_len = size;
-    }
-    else
-    {
-        uint8_t *old_plaintext = NULL;
-        size_t old_plaintext_len;
-        size_t new_plaintext_len;
-
-        rc = cfs_read_aux(real_path, &old_plaintext, &old_plaintext_len, kdf_salt);
-        if (rc != 0)
-        {
-            memset(plaintext, 0, size);
-            free(plaintext);
-            return rc; // erro
-        }
-       
-        if (offset + size > old_plaintext_len) 
-        {
-            new_plaintext_len = offset + size;
-        }
-        else
-        {
-            new_plaintext_len = old_plaintext_len;
-        }
-        
-        uint8_t *plaintext_join = malloc(sizeof(uint8_t) * (new_plaintext_len));
-        if (!plaintext_join)
-        { 
-            memset(old_plaintext, 0, old_plaintext_len);
-            free(old_plaintext);
-            memset(plaintext, 0, size);
-            free(plaintext);
-            return -ENOMEM;
-        }
-        
-        memcpy(plaintext_join, old_plaintext, old_plaintext_len);
-        
-        if ((size_t) offset > old_plaintext_len)
-        {
-            memset(plaintext_join + old_plaintext_len, 0, offset - old_plaintext_len);
-        }
-        
-        memcpy(plaintext_join + offset, plaintext, size);
-
-        //gerar um novo salt (talvez) ? por enquanto, deixar o antigo
-        if (key_derivation_function(senha_global, strlen(senha_global), kdf_salt, key_aes, key_hmac) != 0)
-        {   memset(old_plaintext, 0, old_plaintext_len);
-            free(old_plaintext);
-            memset(plaintext, 0, size);
-            free(plaintext);
-            memset(plaintext_join, 0, new_plaintext_len);
-            free(plaintext_join);
-            return -EIO;
-        }
-
-        crypto_encrypt_aes256_ctr(key_aes, IV, plaintext_join, new_plaintext_len);
-
-        // AAAhmac_sha512(key_hmac, AES256_KEY_LENGTH, plaintext_join, new_plaintext_len, hmac_stored);
-
-        write_buffer = plaintext_join;
-        write_len = new_plaintext_len;
-        memset(old_plaintext, 0, old_plaintext_len);
-        free(old_plaintext);
-    
     }
 
-    uint8_t *authenticated_data = NULL;
-    size_t authenticated_len = 0;
-
-    rc = cfs_build_authenticated_data(
-        kdf_salt, IV, write_buffer, write_len,
-        &authenticated_data, &authenticated_len);
-    if (rc != 0) {
-        if (write_buffer != plaintext)
-        {
-            memset(write_buffer, 0, write_len);
-            free(write_buffer);
-        }
-        memset(plaintext, 0, size);
-        free(plaintext);
-        memset(key_aes, 0, sizeof(key_aes));
-        memset(key_hmac, 0, sizeof(key_hmac));
-        return rc;
-    }
-
-    hmac_sha512(key_hmac, AES256_KEY_LENGTH, authenticated_data, authenticated_len, hmac_stored);
-
-    memset(authenticated_data, 0, authenticated_len);
-    free(authenticated_data);
-
-
-
-    file = fopen(real_path, "wb");
-    if (!file)
-    {
-        
-        if (write_buffer != plaintext)
-        {
-            memset(write_buffer, 0, write_len);
-            free(write_buffer);
-        }
-        memset(plaintext, 0, size);
-        free(plaintext);
-        memset(key_aes, 0, sizeof(key_aes));
-        memset(key_hmac, 0, sizeof(key_hmac));
-        return -errno;
-    }
-
-    //TODO VERIFICAR
-    fwrite(kdf_salt, 1, CFS_SALT_SIZE, file);
-    fwrite(IV, 1, AES_CTR_IV_LENGTH, file);
-    fwrite(write_buffer, 1, write_len, file);
-    fwrite(hmac_stored, 1, HMAC_SHA512_HASH_LENGTH, file);
-    fclose(file);
-
-    if (write_buffer != plaintext)
-    {
-        memset(write_buffer, 0, write_len);
-        free(write_buffer);
-    }
-
-    memset(plaintext, 0, size);
-    free(plaintext);
+    memset(cipher_buf, 0, fh->size == 0 ? 1 : fh->size);
+    free(cipher_buf);
     memset(key_aes, 0, sizeof(key_aes));
     memset(key_hmac, 0, sizeof(key_hmac));
+    return rc;
+}
 
-    return (int) size;
+static int cfs_flush(const char *path, struct fuse_file_info *fi) {
+    (void) path;
+    cfs_fh_t *fh = (cfs_fh_t *)(uintptr_t)fi->fh;
+    return cfs_flush_fh(fh);
+}
+
+static int cfs_release(const char *path, struct fuse_file_info *fi) {
+    (void) path;
+    cfs_fh_t *fh = (cfs_fh_t *)(uintptr_t)fi->fh;
+    if (!fh) return 0;
+
+    int rc = cfs_flush_fh(fh);
+
+    if (fh->data) {
+        memset(fh->data, 0, fh->capacity);
+        free(fh->data);
+    }
+    free(fh);
+    fi->fh = 0;
+    return rc;
 }
 
 
-static int cfs_create(const char* path, mode_t mode, struct fuse_file_info *fi)
-{
-    (void) fi;
+
+static int cfs_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
     char real_path[PATH_MAX];
-    // snprintf(real_path, sizeof(real_path), "%s%s", pasta_oculta, path);
     get_real_path(path, real_path);
 
     int fd = open(real_path, O_CREAT | O_WRONLY | O_TRUNC, mode);
-    if (fd == -1)
-    {
-        return -errno;
-    }
-
+    if (fd == -1) return -errno;
     close(fd);
+
+    cfs_fh_t *fh = calloc(1, sizeof(cfs_fh_t));
+    if (!fh) return -ENOMEM;
+    snprintf(fh->real_path, sizeof(fh->real_path), "%s", real_path);
+
+    fi->fh = (uint64_t)(uintptr_t)fh;
     return 0;
 }
 
@@ -730,7 +622,9 @@ static const struct fuse_operations cfs_oper = {
     .rename     = cfs_rename,
     .mkdir      = cfs_mkdir,
     .rmdir      = cfs_rmdir,
-    .utimens    = cfs_utimens
+    .utimens    = cfs_utimens,
+    .release    = cfs_release,
+    .flush      = cfs_flush
     //TODO CFS_APAGAR
 };
 
